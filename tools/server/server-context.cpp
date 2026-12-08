@@ -2421,6 +2421,19 @@ private:
             res->content     = std::move(slot.generated);
             res->tokens      = std::move(slot.generated_tokens);
         }
+        {
+            int64_t total = 0, shared = 0;
+            for (const auto & ckpt : slot.prompt.checkpoints) {
+                const int64_t sz = (int64_t) ckpt->size();
+                total += sz;
+                if (ckpt.use_count() > 1) {
+                    shared += sz;
+                }
+            }
+            slot.stats.n_checkpoints            = (int32_t) slot.prompt.checkpoints.size();
+            slot.stats.checkpoints_bytes        = total;
+            slot.stats.checkpoints_bytes_shared = shared;
+        }
         res->stats           = slot.stats;
         res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
         res->response_fields = std::move(slot.task->params.response_fields);
@@ -2774,6 +2787,7 @@ private:
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
+        slot.stats.n_checkpoints_created++;
 
         SLT_TRC(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",

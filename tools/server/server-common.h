@@ -454,6 +454,16 @@ struct server_slot_stats {
     bool    cache_rollback_unavailable = false;
     int32_t n_ctx_shifts         = 0; // context shifts during this task's generation
 
+    // the slot's context checkpoints when the task finished (slop fork). Held in host RAM.
+    // checkpoints: how many; checkpoints_bytes: their total size;
+    // checkpoints_bytes_shared: of that, the part also held by a parked copy in the prompt cache
+    // (checkpoints are reference-counted, so that memory exists once and is already in the
+    // cache's own size); checkpoints_created: how many this task created. -1 = not known.
+    int32_t n_checkpoints            = -1;
+    int64_t checkpoints_bytes        = -1;
+    int64_t checkpoints_bytes_shared = -1;
+    int32_t n_checkpoints_created    = 0;
+
     // speculative decoding stats
     // note: the per-position breakdown lives in server_slot, it is not needed in a task result
     uint64_t n_draft_tokens      = 0;

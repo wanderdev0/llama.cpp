@@ -173,6 +173,12 @@ json server_slot_stats::to_json() const {
     if (n_ctx_shifts > 0) {
         base["ctx_shifts"] = n_ctx_shifts;
     }
+    if (n_checkpoints >= 0) {
+        base["checkpoints"]              = n_checkpoints;
+        base["checkpoints_bytes"]        = checkpoints_bytes;
+        base["checkpoints_bytes_shared"] = checkpoints_bytes_shared;
+        base["checkpoints_created"]      = n_checkpoints_created;
+    }
 
     if (n_draft_tokens > 0) {
         base["draft_n"]          = n_draft_tokens;
