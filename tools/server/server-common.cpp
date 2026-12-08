@@ -158,6 +158,21 @@ json server_slot_stats::to_json() const {
         {"predicted_per_token_ms", t_gen_per_token_ms()},
         {"predicted_per_second",   n_gen_tps()},
     };
+    if (cache_held >= 0) {
+        base["cache_held"] = cache_held;
+    }
+    if (cache_common_prefix >= 0) {
+        base["cache_common_prefix"] = cache_common_prefix;
+    }
+    if (cache_checkpoint >= 0) {
+        base["cache_checkpoint"] = cache_checkpoint;
+    }
+    if (cache_rollback_unavailable) {
+        base["cache_rollback_unavailable"] = true;
+    }
+    if (n_ctx_shifts > 0) {
+        base["ctx_shifts"] = n_ctx_shifts;
+    }
 
     if (n_draft_tokens > 0) {
         base["draft_n"]          = n_draft_tokens;

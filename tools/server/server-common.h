@@ -443,6 +443,17 @@ struct server_slot_stats {
     uint64_t n_prompt_processed = 0;
     uint64_t n_gen              = 0;
 
+    // how the prompt was matched to the slot's cache (slop fork); -1 = not known for this task.
+    // held: tokens the slot held when the task was matched (after any host-RAM restore)
+    // common_prefix: of those, how many equal the start of the new prompt
+    // checkpoint: tokens covered by a restored context checkpoint, when one was used
+    // rollback_unavailable: no usable checkpoint, so re-processed from 0 despite a common prefix
+    int32_t cache_held           = -1;
+    int32_t cache_common_prefix  = -1;
+    int32_t cache_checkpoint     = -1;
+    bool    cache_rollback_unavailable = false;
+    int32_t n_ctx_shifts         = 0; // context shifts during this task's generation
+
     // speculative decoding stats
     // note: the per-position breakdown lives in server_slot, it is not needed in a task result
     uint64_t n_draft_tokens      = 0;

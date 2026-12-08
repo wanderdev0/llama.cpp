@@ -3802,6 +3802,7 @@ private:
                 // ref: https://github.com/ggml-org/llama.cpp/pull/24786
                 n_discard = std::clamp(n_discard, 0, std::max(0, n_left - 1));
 
+                slot.stats.n_ctx_shifts++;
                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
 
                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
@@ -4105,6 +4106,9 @@ private:
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 
+                                slot.stats.cache_held          = (int32_t) slot.prompt.tokens.size();
+                                slot.stats.cache_common_prefix = (int32_t) n_past;
+
                                 // the children start from the shared prefix, do not go past it
                                 if (slot.task->n_tokens_shared > 0) {
                                     n_past = std::min(n_past, slot.task->n_tokens_shared);
@@ -4261,11 +4265,13 @@ private:
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
 
+                                        slot.stats.cache_checkpoint = (int32_t) reuse.n_past;
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
                                 }
 
                                 if (reuse.n_past == 0 && !reuse.ckpt) {
+                                    slot.stats.cache_rollback_unavailable = slot.stats.cache_common_prefix > 0;
                                     SLT_TRC(slot, "forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see %s)\n",
                                             "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
                                 }
