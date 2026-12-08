@@ -191,6 +191,26 @@ struct common_chat_msg_spans {
         return false;
     }
 
+    // a user or tool message start: a checkpoint here lets a client rewrite that message's
+    // content (an agent's tool result) and roll back to just before it on SWA/recurrent memory
+    bool is_checkpoint_start(int32_t pos) const {
+        for (auto it = spans.begin(); it != spans.end(); ++it) {
+            if ((it->role == COMMON_CHAT_ROLE_USER || it->role == COMMON_CHAT_ROLE_TOOL) && pos == (int32_t) it->pos) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    int32_t last_tool_message_pos() const {
+        for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
+            if (it->role == COMMON_CHAT_ROLE_TOOL) {
+                return (int32_t) it->pos;
+            }
+        }
+        return -1;
+    }
+
     int32_t last_user_message_pos() const {
         for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
             if (it->role == COMMON_CHAT_ROLE_USER) {
