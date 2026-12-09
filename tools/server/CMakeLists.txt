@@ -29,6 +29,8 @@ add_library(${TARGET} STATIC
     server-schema.h
     server-slot-sched.cpp
     server-slot-sched.h
+    server-prompt-disk.cpp
+    server-prompt-disk.h
 )
 
 if (BUILD_SHARED_LIBS)
@@ -39,6 +41,16 @@ target_include_directories(${TARGET} PRIVATE ../mtmd)
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
 target_link_libraries(${TARGET} PRIVATE vendor::hash)
+
+# prompt cache disk tier (slop fork): AES-GCM from the system OpenSSL, not the vendored BoringSSL
+# build, which sets OPENSSL_NO_ASM and so loses the AES instructions
+find_package(OpenSSL COMPONENTS Crypto)
+if (OpenSSL_FOUND)
+    target_link_libraries(${TARGET} PRIVATE OpenSSL::Crypto)
+    target_compile_definitions(${TARGET} PRIVATE LLAMA_SERVER_CACHE_DISK)
+else()
+    message(STATUS "OpenSSL not found: the prompt cache disk tier is disabled")
+endif()
 
 # llama-server-impl: server logic, reusable by app
 

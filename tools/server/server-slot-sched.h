@@ -2,6 +2,7 @@
 
 #include "server-common.h"
 #include "server-task.h"
+#include "server-prompt-disk.h"
 
 #include <list>
 #include <memory>
@@ -77,13 +78,40 @@ struct server_prompt_cache_state {
     }
 };
 
+// a cached prompt moved to disk (slop fork): the tokens stay in RAM for matching, the state and
+// its checkpoints are in an encrypted file
+struct server_prompt_disk_state {
+    server_prompt prompt; // checkpoints empty, they are in the file
+    std::string   path;
+    size_t        size          = 0; // as server_prompt_cache_state::size() was
+    size_t        n_checkpoints = 0;
+};
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
     }
 
+    ~server_prompt_cache();
+
     std::list<server_prompt_cache_state> states;
+
+    // disk tier (slop fork): entries the RAM limit would drop are written here instead
+    std::string disk_dir;            // empty = disabled
+    size_t      disk_limit = 0;      // in bytes, 0 = no limit
+    pcd_key     disk_key   = {};
+    std::list<server_prompt_disk_state> disk_states;
+
+    // creates dir (0700), removes files left by an earlier process; false = disk tier stays off
+    bool enable_disk(const std::string & dir, int32_t limit_mib);
+
+    size_t disk_size() const;
+
+    // removes the oldest RAM entry, writing it to disk first when the disk tier is on
+    void evict_front();
+
+    void disk_remove(std::list<server_prompt_disk_state>::iterator it);
 
     // in bytes, 0 = no limit
     size_t limit_size = 0;
@@ -100,12 +128,18 @@ struct server_prompt_cache {
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
-    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp) const;
+    // it_disk: when not null and a disk entry is better than every RAM entry, it is set to that
+    // entry and states.cend() is returned
+    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp,
+            std::list<server_prompt_disk_state>::const_iterator * it_disk = nullptr) const;
 
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
     // restore the result of find_better into the slot `id_slot`
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+
+    // reads a disk entry back into the slot and removes the file
+    bool load_disk(server_prompt & prompt, std::list<server_prompt_disk_state>::iterator it, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
     void update();
 };
