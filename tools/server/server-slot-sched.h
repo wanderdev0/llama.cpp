@@ -4,6 +4,8 @@
 #include "server-task.h"
 #include "server-prompt-disk.h"
 
+#include <atomic>
+#include <future>
 #include <list>
 #include <memory>
 #include <vector>
@@ -78,13 +80,26 @@ struct server_prompt_cache_state {
     }
 };
 
+// a disk write running in the background (slop fork): it owns the state until the file is done,
+// so a hit before then restores from RAM
+struct server_prompt_disk_write {
+    server_prompt_data data;
+    std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
+    std::atomic<bool> cancel { false };
+    double            t_ms = 0.0; // set by the writer before it returns
+    std::future<bool> done;
+};
+
 // a cached prompt moved to disk (slop fork): the tokens stay in RAM for matching, the state and
 // its checkpoints are in an encrypted file
 struct server_prompt_disk_state {
-    server_prompt prompt; // checkpoints empty, they are in the file
+    server_prompt prompt; // checkpoints empty, they are in the file (or in `pending`)
     std::string   path;
     size_t        size          = 0; // as server_prompt_cache_state::size() was
     size_t        n_checkpoints = 0;
+
+    // not null while the file is being written
+    std::shared_ptr<server_prompt_disk_write> pending;
 };
 
 struct server_prompt_cache {
@@ -108,8 +123,11 @@ struct server_prompt_cache {
 
     size_t disk_size() const;
 
-    // removes the oldest RAM entry, writing it to disk first when the disk tier is on
+    // removes the oldest RAM entry, writing it to disk in the background when the disk tier is on
     void evict_front();
+
+    // collects finished disk writes; wait = block until every write is done
+    void disk_reap(bool wait);
 
     void disk_remove(std::list<server_prompt_disk_state>::iterator it);
 

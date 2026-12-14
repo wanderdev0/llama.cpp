@@ -5,7 +5,9 @@
 #include "log.h"
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
+#include <system_error>
 
 //
 // server_prompt
@@ -63,6 +65,12 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
 //
 
 server_prompt_cache::~server_prompt_cache() {
+    for (auto & d : disk_states) {
+        if (d.pending) {
+            d.pending->cancel = true;
+            d.pending->done.wait();
+        }
+    }
     for (const auto & d : disk_states) {
         std::error_code ec;
         std::filesystem::remove(d.path, ec);
@@ -111,15 +119,78 @@ size_t server_prompt_cache::disk_size() const {
 }
 
 void server_prompt_cache::disk_remove(std::list<server_prompt_disk_state>::iterator it) {
+    if (it->pending) {
+        // the writer stops at its next piece and removes its partial file
+        it->pending->cancel = true;
+        it->pending->done.wait();
+    }
     std::error_code ec;
     std::filesystem::remove(it->path, ec);
     disk_states.erase(it);
 }
 
 template <typename Buf>
-static bool pcd_write_buf(pcd_writer & w, const Buf & buf) {
+static bool pcd_write_buf(pcd_writer & w, const Buf & buf, const std::atomic<bool> & cancel) {
     const uint64_t n = buf.size();
-    return w.write(&n, sizeof(n)) && (n == 0 || w.write(buf.data(), n));
+    if (!w.write(&n, sizeof(n))) {
+        return false;
+    }
+    // in pieces, so a cancel (a hit on this entry, or its removal) waits for one piece at most
+    constexpr size_t piece = 64u << 20;
+    for (size_t off = 0; off < n; off += piece) {
+        if (cancel.load(std::memory_order_relaxed) || !w.write(buf.data() + off, std::min<size_t>(piece, n - off))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// runs on the writer thread: reads only `job`, which nothing else changes until the write is done
+static bool pcd_write_entry(const std::string & path, const pcd_key & key, server_prompt_disk_write & job) {
+    const int64_t t_start = ggml_time_us();
+
+    pcd_writer w;
+    bool ok = w.open(path, key) && pcd_write_buf(w, job.data.main, job.cancel) && pcd_write_buf(w, job.data.drft, job.cancel);
+
+    const uint32_t count = (uint32_t) job.checkpoints.size();
+    ok = ok && w.write(&count, sizeof(count));
+    for (const auto & ckpt : job.checkpoints) {
+        if (!ok) {
+            break;
+        }
+        const auto & c = *ckpt;
+        ok = w.write(&c.n_tokens, sizeof(c.n_tokens)) && w.write(&c.pos_min, sizeof(c.pos_min)) &&
+             w.write(&c.pos_max, sizeof(c.pos_max)) &&
+             pcd_write_buf(w, c.data_tgt, job.cancel) && pcd_write_buf(w, c.data_dft, job.cancel) &&
+             pcd_write_buf(w, c.data_spec, job.cancel);
+    }
+    // an unfinished writer removes its file when it goes out of scope
+    ok = ok && w.finish();
+
+    job.t_ms = (ggml_time_us() - t_start) / 1000.0;
+    return ok;
+}
+
+void server_prompt_cache::disk_reap(bool wait) {
+    for (auto it = disk_states.begin(); it != disk_states.end();) {
+        auto & job = it->pending;
+        if (!job || (!wait && job->done.wait_for(std::chrono::seconds(0)) != std::future_status::ready)) {
+            ++it;
+            continue;
+        }
+        if (job->done.get()) {
+            SRV_WRN(" - moved oldest entry to disk (size = %.3f MiB, %d tokens, %zu checkpoints) in %.2f ms, in the background\n",
+                    it->size / (1024.0 * 1024.0), it->prompt.n_tokens(), it->n_checkpoints, job->t_ms);
+            job.reset(); // frees the RAM copy
+            ++it;
+        } else {
+            SRV_ERR("prompt cache disk tier: failed to write '%s', dropping the entry\n", it->path.c_str());
+            SRV_WRN(" - removing oldest entry (size = %.3f MiB)\n", it->size / (1024.0 * 1024.0));
+            job.reset();
+            auto cur = it++;
+            disk_remove(cur);
+        }
+    }
 }
 
 template <typename Buf>
@@ -139,35 +210,39 @@ void server_prompt_cache::evict_front() {
     auto & st = states.front();
 
     if (!disk_dir.empty() && (disk_limit == 0 || st.size() <= disk_limit)) {
-        const int64_t t_start = ggml_time_us();
+        // one write at a time, so RAM holds at most one entry beyond the cache limit
+        const int64_t t_wait = ggml_time_us();
+        const bool busy = std::any_of(disk_states.begin(), disk_states.end(), [](const auto & d) { return d.pending != nullptr; });
+        disk_reap(true);
+        if (busy) {
+            SRV_TRC(" - waited %.2f ms for the previous disk write\n", (ggml_time_us() - t_wait) / 1000.0);
+        }
 
         server_prompt_disk_state d;
         d.path          = disk_dir + "/" + pcd_random_name();
         d.size          = st.size();
         d.n_checkpoints = st.prompt.checkpoints.size();
 
-        pcd_writer w;
-        bool ok = w.open(d.path, disk_key) && pcd_write_buf(w, st.data.main) && pcd_write_buf(w, st.data.drft);
+        auto job = std::make_shared<server_prompt_disk_write>();
+        job->data        = std::move(st.data);
+        job->checkpoints = std::move(st.prompt.checkpoints);
 
-        const uint32_t count = (uint32_t) st.prompt.checkpoints.size();
-        ok = ok && w.write(&count, sizeof(count));
-        for (const auto & ckpt : st.prompt.checkpoints) {
-            if (!ok) {
-                break;
+        bool started = d.path.size() > disk_dir.size() + 1;
+        if (started) {
+            try {
+                // the job outlives the thread: disk_remove, load_disk and the destructor wait for it
+                job->done = std::async(std::launch::async, [path = d.path, key = disk_key, j = job.get()]() {
+                    return pcd_write_entry(path, key, *j);
+                });
+            } catch (const std::system_error &) {
+                started = false;
             }
-            const auto & c = *ckpt;
-            ok = w.write(&c.n_tokens, sizeof(c.n_tokens)) && w.write(&c.pos_min, sizeof(c.pos_min)) &&
-                 w.write(&c.pos_max, sizeof(c.pos_max)) &&
-                 pcd_write_buf(w, c.data_tgt) && pcd_write_buf(w, c.data_dft) && pcd_write_buf(w, c.data_spec);
         }
-        ok = ok && w.finish();
 
-        if (ok) {
-            SRV_WRN(" - moved oldest entry to disk (size = %.3f MiB, %d tokens, %u checkpoints) in %.2f ms\n",
-                    d.size / (1024.0 * 1024.0), st.prompt.n_tokens(), count, (ggml_time_us() - t_start) / 1000.0);
-
+        if (started) {
             d.prompt.tokens = std::move(st.prompt.tokens);
             d.prompt.lora   = std::move(st.prompt.lora);
+            d.pending       = std::move(job);
             disk_states.push_back(std::move(d));
             states.pop_front();
 
@@ -178,11 +253,13 @@ void server_prompt_cache::evict_front() {
             }
             return;
         }
-        SRV_ERR("prompt cache disk tier: failed to write '%s', dropping the entry\n", d.path.c_str());
+        SRV_ERR("prompt cache disk tier: cannot start the write of '%s', dropping the entry\n", d.path.c_str());
+        SRV_WRN(" - removing oldest entry (size = %.3f MiB)\n", d.size / (1024.0 * 1024.0));
+        states.pop_front();
+        return;
     }
 
-    // the callers already logged the eviction when the disk tier is off; when it is on and the
-    // write failed, log it here in the wording log readers count as an eviction
+    // the callers already logged the eviction when the disk tier is off
     if (!disk_dir.empty()) {
         SRV_WRN(" - removing oldest entry (size = %.3f MiB)\n", st.size() / (1024.0 * 1024.0));
     }
@@ -191,6 +268,37 @@ void server_prompt_cache::evict_front() {
 
 bool server_prompt_cache::load_disk(server_prompt & prompt, std::list<server_prompt_disk_state>::iterator it, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
     const int64_t t_start = ggml_time_us();
+
+    if (it->pending) {
+        // still being written: the state is in RAM, so restore from there and drop the write
+        auto job = it->pending;
+        job->cancel = true;
+        job->done.wait();
+
+        bool ok = llama_state_seq_set_data_ext(ctx_tgt, job->data.main.data(), job->data.main.size(), id_slot, 0) == job->data.main.size();
+        if (ok && !job->data.drft.empty()) {
+            GGML_ASSERT(ctx_dft);
+            ok = llama_state_seq_set_data_ext(ctx_dft, job->data.drft.data(), job->data.drft.size(), id_slot, 0) == job->data.drft.size();
+        }
+        if (!ok) {
+            SRV_ERR("%s", "prompt cache disk tier: failed to restore an entry still being written, dropping it\n");
+            disk_remove(it);
+            return false;
+        }
+
+        SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
+        SRV_TRC("slot %d: prompt cache restore of an entry still being written to disk: %.3f MiB, from RAM\n",
+                id_slot, it->size / (1024.0 * 1024.0));
+
+        prompt.tokens      = std::move(it->prompt.tokens);
+        prompt.lora        = std::move(it->prompt.lora);
+        prompt.checkpoints = std::move(job->checkpoints);
+
+        disk_remove(it);
+
+        SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
+        return true;
+    }
 
     server_prompt_data data;
     std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
@@ -528,6 +636,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 }
 
 void server_prompt_cache::update() {
+    disk_reap(false);
+
     if (limit_size > 0) {
         while (!states.empty() && size() > limit_size) {
             if (disk_dir.empty()) {
