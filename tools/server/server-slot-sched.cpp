@@ -66,7 +66,7 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
 
 server_prompt_cache::~server_prompt_cache() {
     for (auto & d : disk_states) {
-        if (d.pending) {
+        if (d.pending && d.pending->done.valid()) {
             d.pending->cancel = true;
             d.pending->done.wait();
         }
@@ -119,7 +119,7 @@ size_t server_prompt_cache::disk_size() const {
 }
 
 void server_prompt_cache::disk_remove(std::list<server_prompt_disk_state>::iterator it) {
-    if (it->pending) {
+    if (it->pending && it->pending->done.valid()) {
         // the writer stops at its next piece and removes its partial file
         it->pending->cancel = true;
         it->pending->done.wait();
@@ -171,9 +171,36 @@ static bool pcd_write_entry(const std::string & path, const pcd_key & key, serve
     return ok;
 }
 
+bool server_prompt_cache::disk_start(server_prompt_disk_state & d) {
+    try {
+        // the job outlives the thread: disk_remove, load_disk and the destructor wait for it
+        d.pending->done = std::async(std::launch::async, [path = d.path, key = disk_key, j = d.pending.get()]() {
+            return pcd_write_entry(path, key, *j);
+        });
+        return true;
+    } catch (const std::system_error &) {
+        return false;
+    }
+}
+
 void server_prompt_cache::disk_reap(bool wait) {
     for (auto it = disk_states.begin(); it != disk_states.end();) {
         auto & job = it->pending;
+        if (job && !job->done.valid()) {
+            // queued, not started: start it now only when asked to wait (disk_start_queued starts the rest)
+            if (!wait) {
+                ++it;
+                continue;
+            }
+            if (!disk_start(*it)) {
+                SRV_ERR("prompt cache disk tier: cannot start the write of '%s', dropping the entry\n", it->path.c_str());
+                SRV_WRN(" - removing oldest entry (size = %.3f MiB)\n", it->size / (1024.0 * 1024.0));
+                job.reset();
+                auto cur = it++;
+                disk_remove(cur);
+                continue;
+            }
+        }
         if (!job || (!wait && job->done.wait_for(std::chrono::seconds(0)) != std::future_status::ready)) {
             ++it;
             continue;
@@ -203,6 +230,20 @@ static bool pcd_read_buf(pcd_reader & r, Buf & buf, size_t n_max) {
     return n == 0 || r.read(buf.data(), n);
 }
 
+void server_prompt_cache::disk_start_queued() {
+    for (auto it = disk_states.begin(); it != disk_states.end();) {
+        if (it->pending && !it->pending->done.valid() && !disk_start(*it)) {
+            SRV_ERR("prompt cache disk tier: cannot start the write of '%s', dropping the entry\n", it->path.c_str());
+            SRV_WRN(" - removing oldest entry (size = %.3f MiB)\n", it->size / (1024.0 * 1024.0));
+            it->pending.reset();
+            auto cur = it++;
+            disk_remove(cur);
+            continue;
+        }
+        ++it;
+    }
+}
+
 void server_prompt_cache::evict_front() {
     if (states.empty()) {
         return;
@@ -212,7 +253,7 @@ void server_prompt_cache::evict_front() {
     if (!disk_dir.empty() && (disk_limit == 0 || st.size() <= disk_limit)) {
         // one write at a time, so RAM holds at most one entry beyond the cache limit
         const int64_t t_wait = ggml_time_us();
-        const bool busy = std::any_of(disk_states.begin(), disk_states.end(), [](const auto & d) { return d.pending != nullptr; });
+        const bool busy = std::any_of(disk_states.begin(), disk_states.end(), [](const auto & e) { return e.pending != nullptr; });
         disk_reap(true);
         if (busy) {
             SRV_TRC(" - waited %.2f ms for the previous disk write\n", (ggml_time_us() - t_wait) / 1000.0);
@@ -227,19 +268,10 @@ void server_prompt_cache::evict_front() {
         job->data        = std::move(st.data);
         job->checkpoints = std::move(st.prompt.checkpoints);
 
-        bool started = d.path.size() > disk_dir.size() + 1;
-        if (started) {
-            try {
-                // the job outlives the thread: disk_remove, load_disk and the destructor wait for it
-                job->done = std::async(std::launch::async, [path = d.path, key = disk_key, j = job.get()]() {
-                    return pcd_write_entry(path, key, *j);
-                });
-            } catch (const std::system_error &) {
-                started = false;
-            }
-        }
-
-        if (started) {
+        // queued, not started: a request that evicts usually restores another entry next, and a
+        // write running beside that read slowed both (gemma4:31b, 2026-12-14: read+decrypt of a
+        // 5.2 GiB entry 1.1 s alone, 1.9-2.9 s beside a write). update() starts it after the load.
+        if (d.path.size() > disk_dir.size() + 1) {
             d.prompt.tokens = std::move(st.prompt.tokens);
             d.prompt.lora   = std::move(st.prompt.lora);
             d.pending       = std::move(job);
@@ -253,7 +285,7 @@ void server_prompt_cache::evict_front() {
             }
             return;
         }
-        SRV_ERR("prompt cache disk tier: cannot start the write of '%s', dropping the entry\n", d.path.c_str());
+        SRV_ERR("%s", "prompt cache disk tier: no random file name, dropping the entry\n");
         SRV_WRN(" - removing oldest entry (size = %.3f MiB)\n", d.size / (1024.0 * 1024.0));
         states.pop_front();
         return;
@@ -272,8 +304,10 @@ bool server_prompt_cache::load_disk(server_prompt & prompt, std::list<server_pro
     if (it->pending) {
         // still being written: the state is in RAM, so restore from there and drop the write
         auto job = it->pending;
-        job->cancel = true;
-        job->done.wait();
+        if (job->done.valid()) {
+            job->cancel = true;
+            job->done.wait();
+        }
 
         bool ok = llama_state_seq_set_data_ext(ctx_tgt, job->data.main.data(), job->data.main.size(), id_slot, 0) == job->data.main.size();
         if (ok && !job->data.drft.empty()) {
@@ -672,6 +706,9 @@ void server_prompt_cache::update() {
         SRV_TRC(" - cache disk tier: %zu prompts, %.3f MiB (limit: %.3f MiB)\n",
                 disk_states.size(), disk_size() / (1024.0 * 1024.0), disk_limit / (1024.0 * 1024.0));
     }
+
+    // after the load of this request, if any: see evict_front
+    disk_start_queued();
 
     for (const auto & state : states) {
         SRV_TRC("   - prompt %p: %7d tokens, checkpoints: %2zu, %9.3f MiB\n",

@@ -123,11 +123,15 @@ struct server_prompt_cache {
 
     size_t disk_size() const;
 
-    // removes the oldest RAM entry, writing it to disk in the background when the disk tier is on
+    // removes the oldest RAM entry; when the disk tier is on, queues its write (update() starts it)
     void evict_front();
 
-    // collects finished disk writes; wait = block until every write is done
+    // collects finished disk writes; wait = start the queued ones and block until every write is done
     void disk_reap(bool wait);
+
+    // starts the background writes that evict_front queued
+    void disk_start_queued();
+    bool disk_start(server_prompt_disk_state & d);
 
     void disk_remove(std::list<server_prompt_disk_state>::iterator it);
 
