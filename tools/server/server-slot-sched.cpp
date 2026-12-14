@@ -374,7 +374,18 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 
     auto it_best = states.cend();
 
-    // find the most similar cached prompt, that would also preserve the most context
+    // The entry that reuses the most of the new prompt wins; between equals, the one that keeps
+    // more of itself (smaller, cheaper to restore). Leaving the slot's own prompt takes a strict
+    // gain in reused tokens, and nothing more: it is saved to the cache before any load, so it
+    // is not lost. Requiring a better f_keep than the slot's prompt too meant a short utility call
+    // left in the slot (53 tokens, 40 shared, f_keep 0.755) beat four cached turns of the same
+    // conversation (11,969 tokens shared, f_keep <= 0.697), and qwen3.8 re-prefilled 12,807 tokens:
+    // 12.8 s instead of ~3 s (2026-12-09).
+    const auto better = [&](int lcp_cur, float f_keep_cur, bool beside_base) {
+        return lcp_cur > lcp || (!beside_base && lcp_cur == lcp && f_keep_cur > f_keep_best);
+    };
+
+    // find the cached prompt that reuses the most of the new one
     for (auto it = states.cbegin(); it != states.cend(); ++it) {
         if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
@@ -393,7 +404,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             continue;
         }
 
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+        if (better(lcp_cur, f_keep_cur, it_best == states.cend())) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp         = lcp_cur;
@@ -402,7 +413,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         }
     }
 
-    // the disk tier, by the same rule; a disk entry wins only if strictly better than RAM
+    // the disk tier, by the same rule; a disk entry wins only if it reuses strictly more than RAM
     if (it_disk) {
         *it_disk = disk_states.cend();
 
@@ -420,7 +431,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
                 continue;
             }
 
-            if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+            if (better(lcp_cur, f_keep_cur, true)) {
                 f_keep_best = f_keep_cur;
                 f_sim_best  = f_sim_cur;
                 lcp         = lcp_cur;
