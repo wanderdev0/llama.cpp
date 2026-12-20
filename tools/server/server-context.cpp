@@ -4460,6 +4460,9 @@ private:
                     const auto last_user_pos = spans.last_user_message_pos();
                     const auto last_tool_pos = spans.last_tool_message_pos();
 
+                    // with an ephemeral suffix, one checkpoint at its start replaces the two tail ones
+                    const int32_t ephemeral_pos = slot.task->params.ephemeral_pos;
+
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
@@ -4509,12 +4512,17 @@ private:
                             }
                         }
 
+                        // break at the start of the ephemeral suffix
+                        if (do_checkpoint && ephemeral_pos >= 0 && slot.prompt.n_tokens() == ephemeral_pos) {
+                            break;
+                        }
+
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
                         // create checkpoints that many tokens before the end of the prompt:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
+                        if (do_checkpoint && ephemeral_pos < 0) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
                             bool should_break = false;
@@ -4536,10 +4544,11 @@ private:
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
-                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+                    const bool near_prompt_end = ephemeral_pos < 0 && slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 
-                    const bool is_user_start = spans.is_checkpoint_start(n_tokens_start);
-                    const bool is_last_user_message = n_tokens_start == last_user_pos || n_tokens_start == last_tool_pos;
+                    const bool is_ephemeral_start = ephemeral_pos >= 0 && n_tokens_start == ephemeral_pos;
+                    const bool is_user_start = spans.is_checkpoint_start(n_tokens_start) || is_ephemeral_start;
+                    const bool is_last_user_message = n_tokens_start == last_user_pos || n_tokens_start == last_tool_pos || is_ephemeral_start;
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
@@ -4565,6 +4574,11 @@ private:
                         if (!is_user_start && !near_prompt_end) {
                             do_checkpoint = false;
                         }
+                    }
+
+                    // a checkpoint inside the ephemeral suffix is never reused
+                    if (ephemeral_pos >= 0 && (int32_t) n_tokens_start > ephemeral_pos) {
+                        do_checkpoint = false;
                     }
 
                     const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
@@ -5371,6 +5385,58 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
         }
 
+        // ephemeral suffix: the chat path sends the prompt rendered without it; /completion sends
+        // the suffix's byte offset in the prompt string. Tokenize the part kept the same way as the
+        // prompt and checkpoint at the token common prefix, which also absorbs a BPE merge across
+        // the seam (one token short of it).
+        int32_t ephemeral_pos = -1;
+        if (data.contains("ephemeral_suffix_offset")) {
+            if (inputs.size() != 1) {
+                throw std::invalid_argument("ephemeral_suffix_offset needs a single prompt");
+            }
+            const size_t off = data.at("ephemeral_suffix_offset").get<size_t>();
+            json ref_json = prompt;
+            json * str = ref_json.is_string() ? &ref_json :
+                         (ref_json.is_object() && ref_json.contains("prompt_string")) ? &ref_json["prompt_string"] : nullptr;
+            if (str == nullptr || !str->is_string()) {
+                throw std::invalid_argument("ephemeral_suffix_offset needs a string prompt or a prompt_string");
+            }
+            const std::string full = str->get<std::string>();
+            if (off > full.size()) {
+                throw std::invalid_argument("ephemeral_suffix_offset is past the end of the prompt");
+            }
+            *str = full.substr(0, off);
+
+            // the checkpoint is an optimisation: a part kept that does not tokenize (an offset that
+            // cuts a media marker, say) costs it, not the request
+            server_tokens ref;
+            bool have_ref = true;
+            try {
+                if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+                    ref = process_mtmd_prompt(ctx_server.mctx, str->get<std::string>(), files, ctx_server.init_opt);
+                } else {
+                    ref = std::move(tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, ref_json, true, true, ctx_server.init_opt)[0]);
+                }
+            } catch (const std::exception & e) {
+                SRV_WRN("ephemeral suffix: the part kept does not tokenize (%s), no checkpoint\n", e.what());
+                have_ref = false;
+            }
+
+            if (have_ref) {
+                const size_t n_lcp = inputs[0].get_common_prefix(ref);
+                if (n_lcp > 0 && n_lcp < inputs[0].size()) {
+                    ephemeral_pos = (int32_t) n_lcp;
+                }
+                // the part kept tokenizes on its own to ref.size() tokens; a BPE merge across the seam
+                // costs one. More than that means the prompt is not that part plus a suffix.
+                if (n_lcp + 1 < ref.size()) {
+                    SRV_WRN("ephemeral suffix: prompts part at token %zu, %zu tokens before the end of the part kept\n", n_lcp, ref.size() - n_lcp);
+                } else {
+                    SRV_INF("ephemeral suffix: checkpoint at token %zu of %zu\n", n_lcp, inputs[0].size());
+                }
+            }
+        }
+
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
 
         for (size_t i = 0; i < inputs.size(); i++) {
@@ -5386,6 +5452,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     data);
 
             task.apply_chat_session(chat_session);
+            task.params.ephemeral_pos = ephemeral_pos;
 
             task.id_slot = json_value(data, "id_slot", -1);
             sse_ping_interval = task.params.sse_ping_interval;

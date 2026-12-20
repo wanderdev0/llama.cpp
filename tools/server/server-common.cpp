@@ -1694,12 +1694,54 @@ json oaicompat_chat_params_parse(
 
     inputs.force_pure_content = opt.force_pure_content;
 
+    // ephemeral_suffix: text the client appends to the last message this turn and drops the next.
+    // Render once without it; the part of the prompt kept is where the two renders part.
+    std::string ephemeral_ref_prompt;
+    const std::string ephemeral_suffix = json_value(body, "ephemeral_suffix", std::string());
+    if (!ephemeral_suffix.empty()) {
+        if (inputs.messages.empty()) {
+            throw std::invalid_argument("ephemeral_suffix needs at least one message");
+        }
+        if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE) {
+            throw std::invalid_argument("ephemeral_suffix cannot be used with continue_final_message or an assistant prefill");
+        }
+        ephemeral_ref_prompt = common_chat_templates_apply(opt.tmpls.get(), inputs).prompt.str();
+
+        auto & last = inputs.messages.back();
+        if (last.content_parts.empty()) {
+            last.content += ephemeral_suffix;
+        } else if (last.content_parts.back().type == "text") {
+            last.content_parts.back().text += ephemeral_suffix;
+        } else {
+            common_chat_msg_content_part part;
+            part.type = "text";
+            part.text = ephemeral_suffix;
+            last.content_parts.push_back(std::move(part));
+        }
+    }
+
     // Apply chat template to the list of messages
     common_chat_session_params session_params;
     session_params.echo = json_value(body, "echo", false);
     out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
 
     llama_params["prompt"] = out_session.prompt().str();
+    if (!ephemeral_suffix.empty()) {
+        // the renders agree up to the suffix, then one has the suffix and the other the template's
+        // closing text. Cap at the suffix's position, in case its first bytes match that text.
+        const std::string full = llama_params["prompt"].get<std::string>();
+        size_t k = 0;
+        while (k < full.size() && k < ephemeral_ref_prompt.size() && full[k] == ephemeral_ref_prompt[k]) {
+            k++;
+        }
+        // a gap of whitespace alone is a template trimming the content's end, which is harmless
+        const size_t at = full.rfind(ephemeral_suffix);
+        if (at == std::string::npos || (k < at && full.find_first_not_of(" \t\r\n", k) < at)) {
+            LOG_WRN("ephemeral_suffix: the template rendered earlier text differently with the suffix, the renders part at byte %zu, the suffix is at %zu\n",
+                    k, at == std::string::npos ? (size_t) 0 : at);
+        }
+        llama_params["ephemeral_suffix_offset"] = at == std::string::npos ? k : std::min(k, at);
+    }
 
     // Reasoning budget: pass parameters through to sampling layer
     {
@@ -1740,7 +1782,7 @@ json oaicompat_chat_params_parse(
     }
 
     // the session owns these, the server applies them with server_task::apply_chat_session()
-    for (const char * key : { "grammar_lazy", "grammar_triggers", "preserved_tokens" }) {
+    for (const char * key : { "grammar_lazy", "grammar_triggers", "preserved_tokens", "ephemeral_suffix" }) {
         llama_params.erase(key);
     }
     if (!out_session.grammar().empty()) {

@@ -125,6 +125,11 @@ struct task_params {
     // message spans for checkpointing
     common_chat_msg_spans message_spans;
 
+    // ephemeral suffix: the prompt ends in a part the client drops next turn. This is the token
+    // count of the part it keeps, the common prefix of the prompt tokenized with and without the
+    // suffix. One checkpoint goes here, and the two tail checkpoints (inside the suffix) are skipped.
+    int32_t ephemeral_pos = -1;
+
     // Embeddings
     int32_t embd_normalize = 2; // (-1=none, 0=max absolute int16, 1=taxicab, 2=Euclidean/L2, >2=p-norm)
 
